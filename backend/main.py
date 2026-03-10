@@ -3,7 +3,6 @@ import shutil
 import subprocess
 import re
 import tempfile
-from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File
 from openai import OpenAI
@@ -99,6 +98,10 @@ def make_white_bg(path: str, width=1080, height=1920):
     img.save(path)
 
 
+def scale_keep_ratio(w, h):
+    return f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+
+
 def cut_video(
     input_file: str,
     start: str,
@@ -141,38 +144,43 @@ def cut_video(
             make_white_bg(bg_path)
 
             if template_index == 0:
-                # 상단 흰색 + 영상 세로 꽉 (y=430)
-                vid_w, vid_h, vid_y = 1080, 1490, 430
-                tc = "white"
-                border = ":borderw=4:bordercolor=black"
-                mx, my = "(w-text_w)/2", 180
-                sx, sy = "(w-text_w)/2", 290
-                songx, songy = "90", 520
-                artx, arty = "90", 585
-                relx, rely = "90", 640
+                # 흰 배경 + 상단 텍스트(검정) + 영상(비율유지, y=250) + 하단 곡정보
+                vid_w, vid_h, vid_y = 1080, 1490, 250
+                vid_x = "(W-w)/2"
+                tc = "black"
+                border = ""
+                mx, my = "(w-text_w)/2", 50
+                sx, sy = "(w-text_w)/2", 145
+                songx, songy = "(w-text_w)/2", 1790
+                artx, arty = "(w-text_w)/2", 1840
+                relx, rely = "(w-text_w)/2", 1885
 
             elif template_index == 1:
-                # 상단 흰색(텍스트) + 중간 16:9 영상(y=430) + 하단 흰색(곡정보)
-                vid_w, vid_h, vid_y = 1080, 607, 430
+                # 흰 배경 + 상단 텍스트 + 16:9 영상(정중앙) + 하단 곡정보
+                vid_w, vid_h = 1080, 607
+                vid_y = (1920 - 607) // 2  # 656 → 정중앙
+                vid_x = "(W-w)/2"
                 tc = "black"
                 border = ""
-                mx, my = "(w-text_w)/2", 150
-                sx, sy = "(w-text_w)/2", 255
-                songx, songy = "(w-text_w)/2", 1110
-                artx, arty = "(w-text_w)/2", 1165
-                relx, rely = "(w-text_w)/2", 1215
+                mx, my = "(w-text_w)/2", 50
+                sx, sy = "(w-text_w)/2", 145
+                songx, songy = "(w-text_w)/2", 1390
+                artx, arty = "(w-text_w)/2", 1440
+                relx, rely = "(w-text_w)/2", 1485
 
             else:  # 3
-                # 상단 흰색(텍스트) + 중간 큰 영상(y=500) + 하단 흰색(곡정보)
-                vid_w, vid_h, vid_y = 1080, 1030, 500
+                # 흰 배경 + 상단 텍스트 + 큰 영상(비율유지, y=250) + 하단 곡정보
+                vid_w, vid_h, vid_y = 1080, 1030, 250
+                vid_x = "(W-w)/2"
                 tc = "black"
                 border = ""
-                mx, my = "(w-text_w)/2", 160
-                sx, sy = "(w-text_w)/2", 265
-                songx, songy = "(w-text_w)/2", 1590
-                artx, arty = "(w-text_w)/2", 1645
-                relx, rely = "(w-text_w)/2", 1695
+                mx, my = "(w-text_w)/2", 50
+                sx, sy = "(w-text_w)/2", 145
+                songx, songy = "(w-text_w)/2", 1370
+                artx, arty = "(w-text_w)/2", 1420
+                relx, rely = "(w-text_w)/2", 1465
 
+            scale_filter = scale_keep_ratio(vid_w, vid_h)
             txt = (
                 f"drawtext=fontfile='{font}':text='{m}':fontcolor={tc}:fontsize=70:x={mx}:y={my}{border},"
                 f"drawtext=fontfile='{font}':text='{s}':fontcolor={tc}:fontsize=45:x={sx}:y={sy}{border},"
@@ -187,7 +195,7 @@ def cut_video(
                 "-loop", "1", "-i", bg_path,
                 "-i", clip_path,
                 "-filter_complex",
-                f"[1:v]scale={vid_w}:{vid_h}[vid];[0:v][vid]overlay=x=0:y={vid_y}[bg2];[bg2]{txt}[outv]",
+                f"[1:v]{scale_filter}[vid];[0:v][vid]overlay=x={vid_x}:y={vid_y}[bg2];[bg2]{txt}[outv]",
                 "-map", "[outv]",
                 "-map", "1:a?",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "20",
@@ -214,7 +222,7 @@ def cut_video(
             relx, rely = "(w-text_w)/2", 1855
 
             txt = (
-                f"scale=1080:1920:force_original_aspect_ratio=cover,crop=1080:1920,"
+                f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
                 f"drawtext=fontfile='{font}':text='{m}':fontcolor={tc}:fontsize=70:x={mx}:y={my}{border},"
                 f"drawtext=fontfile='{font}':text='{s}':fontcolor={tc}:fontsize=45:x={sx}:y={sy}{border},"
                 f"drawtext=fontfile='{font}':text='{song}':fontcolor={tc}:fontsize=38:x={songx}:y={songy}{border2},"
@@ -250,21 +258,105 @@ def home():
 
 @app.post("/upload")
 async def upload_video(file: UploadFile = File(...)):
+    os.makedirs("storage", exist_ok=True)
     file_path = f"storage/{file.filename}"
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
     return {"filename": file.filename, "path": file_path}
 
 
+@app.post("/process-local")
+def process_local(
+    file_path: str,
+    song_title: str = "곡 제목",
+    artist: str = "아티스트",
+    release_date: str = "",
+):
+    if not os.path.exists(file_path):
+        return {"error": f"파일 없음: {file_path}"}
+
+    model = whisper.load_model("base")
+    result = model.transcribe(file_path)
+    transcript = result["text"]
+    segments = result.get("segments", [])
+
+    if segments:
+        generate_srt(segments, "storage/subtitles.srt")
+
+    main_text, sub_text = generate_video_text(transcript)
+
+    prompt = f"""
+다음 자막에서 유튜브 쇼츠로 사용할 하이라이트 구간 5개를 찾아라.
+조건: 각 구간 반드시 50~59초, 임팩트 있는 부분, 후킹 요소 강한 부분
+
+자막: {transcript}
+
+결과 형식
+1.
+시작시간:
+끝시간:
+
+2.
+시작시간:
+끝시간:
+
+3.
+시작시간:
+끝시간:
+
+4.
+시작시간:
+끝시간:
+
+5.
+시작시간:
+끝시간:
+"""
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": prompt}],
+    )
+    highlight_text = response.choices[0].message.content
+    highlights = parse_highlights(highlight_text)
+
+    os.makedirs("storage/clips", exist_ok=True)
+    clips = []
+    for i, (start, end) in enumerate(highlights[:5]):
+        output_path = f"storage/clips/short_{i}.mp4"
+        cut_video(
+            input_file=file_path,
+            start=start,
+            end=end,
+            template_index=i,
+            main_text=main_text,
+            sub_text=sub_text,
+            song_title=song_title,
+            artist=artist,
+            release_date=release_date,
+            output_file=output_path,
+        )
+        clips.append(output_path)
+
+    return {
+        "video": file_path,
+        "main_text": main_text,
+        "sub_text": sub_text,
+        "highlights": highlight_text,
+        "clips": clips,
+    }
+
+
 @app.get("/download")
 def download_video(url: str):
-    ydl_opts = {
-        "outtmpl": "storage/%(title)s.%(ext)s",
-        "format": "best",
-        "noplaylist": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    cmd = [
+        "/opt/homebrew/bin/yt-dlp",
+        "-f", "b",
+        "-o", "storage/%(title)s.%(ext)s",
+        "--cookies-from-browser", "chrome",
+        "--user-agent", "Mozilla/5.0",
+        url
+    ]
+    subprocess.run(cmd, check=True)
     return {"status": "download complete"}
 
 
@@ -275,32 +367,31 @@ def process_video(
     artist: str = "아티스트",
     release_date: str = "",
 ):
-    # 1. 유튜브 다운로드
     ydl_opts = {
         "outtmpl": "storage/%(title)s.%(ext)s",
         "format": "best",
         "noplaylist": True,
         "quiet": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["tv", "web"]
+            }
+        }
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
         filename = ydl.prepare_filename(info)
 
-    # 2. Whisper 자막 생성
     model = whisper.load_model("base")
     result = model.transcribe(filename)
     transcript = result["text"]
     segments = result.get("segments", [])
 
-    # 3. SRT 저장
-    srt_path = "storage/subtitles.srt"
     if segments:
-        generate_srt(segments, srt_path)
+        generate_srt(segments, "storage/subtitles.srt")
 
-    # 4. 메인/서브 워딩 자동 생성
     main_text, sub_text = generate_video_text(transcript)
 
-    # 5. GPT 하이라이트 추출
     prompt = f"""
 다음 자막에서 유튜브 쇼츠로 사용할 하이라이트 구간 5개를 찾아라.
 
@@ -341,7 +432,6 @@ def process_video(
     highlight_text = response.choices[0].message.content
     highlights = parse_highlights(highlight_text)
 
-    # 6. 쇼츠 5개 생성
     clips = []
     for i, (start, end) in enumerate(highlights[:5]):
         output_path = f"storage/clips/short_{i}.mp4"
